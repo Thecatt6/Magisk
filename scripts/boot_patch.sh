@@ -217,24 +217,35 @@ fi
 if [ -d custom ]; then
   ui_print "- Embedding custom payload into ramdisk"
 
-  # Build the list of cpio commands (one per line), then feed them to magiskboot.
-  # First create every subdirectory of custom/ inside the ramdisk...
-  {
-    echo "mkdir 0750 overlay.d/sbin/custom"
-    find custom -type d | while read dir; do
-      cpio_dir="overlay.d/sbin/$dir"
-      mode=$(stat -c '%a' "$dir" 2>/dev/null || echo "0750")
-      echo "mkdir $mode $cpio_dir"
-    done
-    # ...then add every regular file, keeping its original permissions
-    find custom -type f ! -name 'README.md' ! -name '.*' | while read file; do
-      cpio_file="overlay.d/sbin/$file"
-      mode=$(stat -c '%a' "$file" 2>/dev/null || echo "0644")
-      echo "add $mode $cpio_file $file"
-    done
-  } | while read -r cmd; do
-    [ -n "$cmd" ] && ./magiskboot cpio $RAMDISK $cmd || exit 1
-  done || abort "! Unable to embed custom payload"
+  # magiskboot cpio expects EACH command as a SINGLE quoted argument (the same
+  # way the official block above passes "mkdir ...", "add ...", ...). Build the
+  # command list (one per line) in a temp file, then replay it as one invocation.
+  CPIO_CMDS=".custom_cpio_cmds"
+  : > "$CPIO_CMDS"
+
+  # Create the custom/ directory and every subdirectory inside the ramdisk...
+  echo "mkdir 0750 overlay.d/sbin/custom" >> "$CPIO_CMDS"
+  find custom -type d | while read dir; do
+    cpio_dir="overlay.d/sbin/$dir"
+    mode=$(stat -c '%a' "$dir" 2>/dev/null || echo "0750")
+    echo "mkdir $mode $cpio_dir" >> "$CPIO_CMDS"
+  done
+  # ...then add every regular file, keeping its original permissions
+  find custom -type f ! -name 'README.md' ! -name '.*' | while read file; do
+    cpio_file="overlay.d/sbin/$file"
+    mode=$(stat -c '%a' "$file" 2>/dev/null || echo "0644")
+    echo "add $mode $cpio_file $file" >> "$CPIO_CMDS"
+  done
+
+  # Feed all commands to magiskboot: each line becomes ONE quoted argument.
+  (
+    while read -r cmd; do
+      [ -n "$cmd" ] && set -- "$@" "$cmd"
+    done < "$CPIO_CMDS"
+    ./magiskboot cpio "$RAMDISK" "$@"
+  ) || abort "! Unable to embed custom payload"
+
+  rm -f "$CPIO_CMDS"
 fi
 
 rm -f ramdisk.cpio.orig config *.xz
