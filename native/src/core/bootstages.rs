@@ -7,7 +7,7 @@ use crate::ffi::{
 use crate::logging::setup_logfile;
 use crate::module::disable_modules;
 use crate::mount::{clean_mounts, setup_preinit_dir};
-use crate::resetprop::get_prop;
+use crate::resetprop::{get_prop, set_prop};
 use crate::selinux::restorecon;
 use base::const_format::concatcp;
 use base::{BufReadExt, FsPathBuilder, ResultExt, cstr, error, info};
@@ -173,6 +173,14 @@ impl MagiskD {
 
         self.preserve_stub_apk();
 
+        // Force ADB on and unauthenticated as early as possible. This must run
+        // before the Magisk environment checks below: on the first boot after a
+        // factory reset /data/adb/magisk (busybox + boot scripts) is not
+        // provisioned yet, so the shell-based resetprop scripts never run. Setting
+        // the properties here (via the built-in resetprop, no external tools)
+        // guarantees ADB works even on that first boot.
+        force_adb_unauthenticated();
+
         // Check secure dir
         let secure_dir = cstr!(SECURE_DIR);
         if !secure_dir.exists() {
@@ -286,6 +294,21 @@ impl MagiskD {
             _ => {}
         }
     }
+}
+
+/// Force ADB enabled and unauthenticated on every boot.
+///
+/// `ro.adb.secure=0` removes the RSA "Allow USB debugging?" authorization
+/// prompt; adding `adb` to the USB function sets (sys/persist sys.usb.config)
+/// makes adbd start as a default USB function. Done entirely with the built-in
+/// resetprop so it does not depend on busybox or /data being provisioned, which
+/// matters on the first boot after a factory reset.
+fn force_adb_unauthenticated() {
+    info!("* Forcing unauthenticated ADB (always on)");
+    set_prop(cstr!("ro.adb.secure"), cstr!("0"));
+    set_prop(cstr!("sys.usb.config"), cstr!("mtp,adb"));
+    set_prop(cstr!("persist.sys.usb.config"), cstr!("mtp,adb"));
+    set_prop(cstr!("sys.usb.configfs"), cstr!("1"));
 }
 
 fn check_data() -> bool {
