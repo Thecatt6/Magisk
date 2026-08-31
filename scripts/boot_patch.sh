@@ -24,6 +24,10 @@
 # stub.apk           binary    The stub Magisk app to embed into ramdisk.
 # chromeos           folder    This folder includes the utility and keys to sign
 #                  (optional)  chromeos boot images. Only used for Pixel C.
+# custom             folder    A folder with user customizations (deploy.sh and
+#                  (optional)  payload files). Embedded into the ramdisk and
+#                              re-deployed by magiskd at every boot, so it
+#                              survives factory resets. See custom/README.md.
 #
 #######################################################################################
 
@@ -201,6 +205,37 @@ fi
 "mkdir 000 .backup" \
 "add 000 .backup/.magisk config" \
 || abort "! Unable to patch ramdisk"
+
+##################
+# Custom Payload
+##################
+
+# Embed the custom/ folder (user modifications) into the ramdisk under
+# overlay.d/sbin/custom. magiskinit moves overlay.d/sbin contents into the
+# Magisk tmpfs at boot, so the payload survives factory resets and magiskd
+# re-deploys it on every boot (see bootstages.rs).
+if [ -d custom ]; then
+  ui_print "- Embedding custom payload into ramdisk"
+
+  # Build the list of cpio commands (one per line), then feed them to magiskboot.
+  # First create every subdirectory of custom/ inside the ramdisk...
+  {
+    echo "mkdir 0750 overlay.d/sbin/custom"
+    find custom -type d | while read dir; do
+      cpio_dir="overlay.d/sbin/$dir"
+      mode=$(stat -c '%a' "$dir" 2>/dev/null || echo "0750")
+      echo "mkdir $mode $cpio_dir"
+    done
+    # ...then add every regular file, keeping its original permissions
+    find custom -type f ! -name 'README.md' ! -name '.*' | while read file; do
+      cpio_file="overlay.d/sbin/$file"
+      mode=$(stat -c '%a' "$file" 2>/dev/null || echo "0644")
+      echo "add $mode $cpio_file $file"
+    done
+  } | while read -r cmd; do
+    [ -n "$cmd" ] && ./magiskboot cpio $RAMDISK $cmd || exit 1
+  done || abort "! Unable to embed custom payload"
+fi
 
 rm -f ramdisk.cpio.orig config *.xz
 

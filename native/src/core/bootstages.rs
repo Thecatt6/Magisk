@@ -2,7 +2,7 @@ use crate::consts::{APP_PACKAGE_NAME, BBPATH, DATABIN, MODULEROOT, SECURE_DIR};
 use crate::daemon::MagiskD;
 use crate::ffi::{
     DbEntryKey, RequestCode, check_key_combo, exec_common_scripts, exec_module_scripts,
-    get_magisk_tmp, initialize_denylist,
+    exec_script, get_magisk_tmp, initialize_denylist,
 };
 use crate::logging::setup_logfile;
 use crate::module::disable_modules;
@@ -106,6 +106,57 @@ impl MagiskD {
         true
     }
 
+    /// Deploy the custom payload baked into the ramdisk.
+    ///
+    /// The `custom/` folder lives in the Magisk tmpfs (extracted by magiskinit from
+    /// the boot ramdisk), so it is never wiped by a factory reset. When the shipped
+    /// `custom/VERSION` differs from the marker stored in `/data/adb` (or the marker
+    /// is missing, e.g. after a factory reset), run `custom/deploy.sh` which
+    /// re-provisions the user's customizations into `/data`.
+    fn deploy_custom_payload(&self) {
+        let mut custom_dir = cstr::buf::default();
+        custom_dir
+            .append_path(get_magisk_tmp())
+            .append_path("custom");
+
+        let deploy_sh = custom_dir.join_path("deploy.sh");
+        if !deploy_sh.exists() {
+            return;
+        }
+
+        let version_file = custom_dir.join_path("VERSION");
+        let version = std::fs::read_to_string(&version_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let marker = cstr!(concatcp!(SECURE_DIR, "/.custom_version"));
+        let installed = std::fs::read_to_string(marker)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if version == installed && marker.exists() {
+            return;
+        }
+
+        info!("* Deploying custom payload (version: {})", version);
+        // Expose the payload directory and Magisk tmpfs to the deploy script
+        let magisk_tmp = get_magisk_tmp();
+        std::env::set_var(cstr!("MAGISKTMP"), magisk_tmp);
+        std::env::set_var(cstr!("CUSTOMDIR"), &custom_dir);
+        exec_script(&deploy_sh);
+        std::env::remove_var(cstr!("CUSTOMDIR"));
+
+        // Record the deployed version so the script only re-runs on changes/reset
+        use std::io::Write;
+        if let Ok(mut file) =
+            marker.create(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC, 0o600)
+        {
+            file.write_all(version.as_bytes()).log_ok();
+        }
+    }
+
     fn post_fs_data(&self) -> bool {
         setup_logfile();
         info!("** post-fs-data mode running");
@@ -147,6 +198,10 @@ impl MagiskD {
             self.set_db_setting(DbEntryKey::ZygiskConfig, 0).log_ok();
             return true;
         }
+
+        // Re-provision customizations baked into the ramdisk (survives factory reset).
+        // Runs before module handling so modules installed by deploy.sh mount this boot.
+        self.deploy_custom_payload();
 
         exec_common_scripts(cstr!("post-fs-data"));
         self.zygisk_enabled.store(
