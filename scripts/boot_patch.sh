@@ -238,7 +238,10 @@ if [ -d custom ]; then
   done
 
   # Feed all commands to magiskboot: each line becomes ONE quoted argument.
+  # Run in a subshell and clear its positional params first, otherwise the
+  # script's own args (the boot image path) would leak into "$@".
   (
+    set --
     while read -r cmd; do
       [ -n "$cmd" ] && set -- "$@" "$cmd"
     done < "$CPIO_CMDS"
