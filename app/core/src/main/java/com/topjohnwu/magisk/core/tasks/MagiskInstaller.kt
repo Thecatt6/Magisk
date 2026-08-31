@@ -196,7 +196,7 @@ abstract class MagiskInstallImpl protected constructor(
     }
 
     /** Recursively extract an asset directory (e.g. "custom") into [dest]. */
-    private fun extractAssetDir(assetPath: String, dest: File) {
+    private suspend fun extractAssetDir(assetPath: String, dest: File) {
         val entries = context.assets.list(assetPath) ?: return
         if (entries.isEmpty()) {
             // It's a file, not a directory
