@@ -114,17 +114,25 @@ impl MagiskD {
     /// is missing, e.g. after a factory reset), run `custom/deploy.sh` which
     /// re-provisions the user's customizations into `/data`.
     fn deploy_custom_payload(&self) {
-        let mut custom_dir = cstr::buf::default();
-        custom_dir
-            .append_path(get_magisk_tmp())
-            .append_path("custom");
+        let magisk_tmp = get_magisk_tmp();
 
-        let deploy_sh = custom_dir.join_path("deploy.sh");
+        let mut custom_dir = cstr::buf::default();
+        custom_dir.append_path(magisk_tmp).append_path("custom");
+
+        let mut deploy_sh = cstr::buf::default();
+        deploy_sh
+            .append_path(magisk_tmp)
+            .append_path("custom")
+            .append_path("deploy.sh");
         if !deploy_sh.exists() {
             return;
         }
 
-        let version_file = custom_dir.join_path("VERSION");
+        let mut version_file = cstr::buf::default();
+        version_file
+            .append_path(magisk_tmp)
+            .append_path("custom")
+            .append_path("VERSION");
         let version = std::fs::read_to_string(&version_file)
             .unwrap_or_default()
             .trim()
@@ -141,12 +149,14 @@ impl MagiskD {
         }
 
         info!("* Deploying custom payload (version: {})", version);
-        // Expose the payload directory and Magisk tmpfs to the deploy script
-        let magisk_tmp = get_magisk_tmp();
-        std::env::set_var(cstr!("MAGISKTMP"), magisk_tmp);
-        std::env::set_var(cstr!("CUSTOMDIR"), &custom_dir);
+        // Expose the payload directory and Magisk tmpfs to the deploy script.
+        // env mutation is unsafe in Rust 2024; this runs single-threaded at boot.
+        unsafe {
+            std::env::set_var(cstr!("MAGISKTMP"), magisk_tmp);
+            std::env::set_var(cstr!("CUSTOMDIR"), &custom_dir);
+        }
         exec_script(&deploy_sh);
-        std::env::remove_var(cstr!("CUSTOMDIR"));
+        unsafe { std::env::remove_var(cstr!("CUSTOMDIR")) };
 
         // Record the deployed version so the script only re-runs on changes/reset
         use std::io::Write;
