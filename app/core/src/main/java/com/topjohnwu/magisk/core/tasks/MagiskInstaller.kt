@@ -171,6 +171,8 @@ abstract class MagiskInstallImpl protected constructor(
                 val dest = File(installDir, name)
                 context.assets.open(name).writeTo(dest)
             }
+            // Extract custom persistent payload (embedded into the ramdisk by boot_patch.sh)
+            extractAssetDir("custom", File(installDir, "custom"))
         } catch (e: Exception) {
             console.add("! Unable to extract files")
             Timber.e(e)
@@ -191,6 +193,21 @@ abstract class MagiskInstallImpl protected constructor(
         }
 
         return true
+    }
+
+    /** Recursively extract an asset directory (e.g. "custom") into [dest]. */
+    private suspend fun extractAssetDir(assetPath: String, dest: File) {
+        val entries = context.assets.list(assetPath) ?: return
+        if (entries.isEmpty()) {
+            // It's a file, not a directory
+            dest.parentFile?.mkdirs()
+            context.assets.open(assetPath).writeTo(dest)
+            return
+        }
+        dest.mkdirs()
+        for (entry in entries) {
+            extractAssetDir("$assetPath/$entry", File(dest, entry))
+        }
     }
 
     private suspend fun InputStream.copyAndCloseOut(out: OutputStream) =

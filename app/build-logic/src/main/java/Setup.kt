@@ -178,6 +178,12 @@ fun Project.setupCoreLib() {
                     include("util_functions.sh", "boot_patch.sh", "addon.d.sh",
                         "app_functions.sh", "uninstaller.sh", "module_installer.sh")
                 }
+                // Custom persistent payload: the whole custom/ folder is embedded
+                // into the boot ramdisk by boot_patch.sh and survives factory resets.
+                from(rootFile("custom")) {
+                    into("custom")
+                    exclude("README.md")
+                }
                 into("chromeos") {
                     from(rootFile("tools/futility"))
                     from(rootFile("tools/keys")) {

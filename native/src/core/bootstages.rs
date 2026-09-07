@@ -2,12 +2,12 @@ use crate::consts::{APP_PACKAGE_NAME, BBPATH, DATABIN, MODULEROOT, SECURE_DIR};
 use crate::daemon::MagiskD;
 use crate::ffi::{
     DbEntryKey, RequestCode, check_key_combo, exec_common_scripts, exec_module_scripts,
-    get_magisk_tmp, initialize_denylist,
+    exec_script, get_magisk_tmp, initialize_denylist,
 };
 use crate::logging::setup_logfile;
 use crate::module::disable_modules;
 use crate::mount::{clean_mounts, setup_preinit_dir};
-use crate::resetprop::get_prop;
+use crate::resetprop::{get_prop, set_prop};
 use crate::selinux::restorecon;
 use base::const_format::concatcp;
 use base::{BufReadExt, FsPathBuilder, ResultExt, cstr, error, info};
@@ -106,11 +106,80 @@ impl MagiskD {
         true
     }
 
+    /// Deploy the custom payload baked into the ramdisk.
+    ///
+    /// The `custom/` folder lives in the Magisk tmpfs (extracted by magiskinit from
+    /// the boot ramdisk), so it is never wiped by a factory reset. When the shipped
+    /// `custom/VERSION` differs from the marker stored in `/data/adb` (or the marker
+    /// is missing, e.g. after a factory reset), run `custom/deploy.sh` which
+    /// re-provisions the user's customizations into `/data`.
+    fn deploy_custom_payload(&self) {
+        let magisk_tmp = get_magisk_tmp();
+
+        let mut custom_dir = cstr::buf::default();
+        custom_dir.append_path(magisk_tmp).append_path("custom");
+
+        let mut deploy_sh = cstr::buf::default();
+        deploy_sh
+            .append_path(magisk_tmp)
+            .append_path("custom")
+            .append_path("deploy.sh");
+        if !deploy_sh.exists() {
+            return;
+        }
+
+        let mut version_file = cstr::buf::default();
+        version_file
+            .append_path(magisk_tmp)
+            .append_path("custom")
+            .append_path("VERSION");
+        let version = std::fs::read_to_string(&version_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let marker = cstr!(concatcp!(SECURE_DIR, "/.custom_version"));
+        let installed = std::fs::read_to_string(marker)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if version == installed && marker.exists() {
+            return;
+        }
+
+        info!("* Deploying custom payload (version: {})", version);
+        // Expose the payload directory and Magisk tmpfs to the deploy script.
+        // env mutation is unsafe in Rust 2024; this runs single-threaded at boot.
+        unsafe {
+            std::env::set_var(cstr!("MAGISKTMP"), magisk_tmp);
+            std::env::set_var(cstr!("CUSTOMDIR"), &custom_dir);
+        }
+        exec_script(&deploy_sh);
+        unsafe { std::env::remove_var(cstr!("CUSTOMDIR")) };
+
+        // Record the deployed version so the script only re-runs on changes/reset
+        use std::io::Write;
+        if let Ok(mut file) =
+            marker.create(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC, 0o600)
+        {
+            file.write_all(version.as_bytes()).log_ok();
+        }
+    }
+
     fn post_fs_data(&self) -> bool {
         setup_logfile();
         info!("** post-fs-data mode running");
 
         self.preserve_stub_apk();
+
+        // Force ADB on and unauthenticated as early as possible. This must run
+        // before the Magisk environment checks below: on the first boot after a
+        // factory reset /data/adb/magisk (busybox + boot scripts) is not
+        // provisioned yet, so the shell-based resetprop scripts never run. Setting
+        // the properties here (via the built-in resetprop, no external tools)
+        // guarantees ADB works even on that first boot.
+        force_adb_unauthenticated();
 
         // Check secure dir
         let secure_dir = cstr!(SECURE_DIR);
@@ -147,6 +216,10 @@ impl MagiskD {
             self.set_db_setting(DbEntryKey::ZygiskConfig, 0).log_ok();
             return true;
         }
+
+        // Re-provision customizations baked into the ramdisk (survives factory reset).
+        // Runs before module handling so modules installed by deploy.sh mount this boot.
+        self.deploy_custom_payload();
 
         exec_common_scripts(cstr!("post-fs-data"));
         self.zygisk_enabled.store(
@@ -221,6 +294,21 @@ impl MagiskD {
             _ => {}
         }
     }
+}
+
+/// Force ADB enabled and unauthenticated on every boot.
+///
+/// `ro.adb.secure=0` removes the RSA "Allow USB debugging?" authorization
+/// prompt; adding `adb` to the USB function sets (sys/persist sys.usb.config)
+/// makes adbd start as a default USB function. Done entirely with the built-in
+/// resetprop so it does not depend on busybox or /data being provisioned, which
+/// matters on the first boot after a factory reset.
+fn force_adb_unauthenticated() {
+    info!("* Forcing unauthenticated ADB (always on)");
+    set_prop(cstr!("ro.adb.secure"), cstr!("0"));
+    set_prop(cstr!("sys.usb.config"), cstr!("mtp,adb"));
+    set_prop(cstr!("persist.sys.usb.config"), cstr!("mtp,adb"));
+    set_prop(cstr!("sys.usb.configfs"), cstr!("1"));
 }
 
 fn check_data() -> bool {
